@@ -89,7 +89,7 @@
   </div>
 
   <div class="card">
-    <h2>2. 下载当前合档结果</h2>
+    <h2>2. 下载当前合档结果（可作回单核对的对照档）</h2>
     {% if meta %}
       <table>
         <tbody>
@@ -105,6 +105,10 @@
                   （实测范围 {{ meta.new.min_level }} ~ {{ meta.new.max_level }} mm）</td></tr>
         </tbody>
       </table>
+      {% if ref_digest %}
+        <p class="muted">对照档内容 SHA-256（核对回单时请填此摘要）：<br>
+        <code>{{ ref_digest }}</code></p>
+      {% endif %}
     {% else %}
       <p class="muted">尚无成功合档文件。合档成功后此处显示元数据并提供下载。</p>
     {% endif %}
@@ -113,7 +117,7 @@
   </div>
 
   <div class="card">
-    <h2>3. 样例数据（无需上传，直接体验完整流程）</h2>
+    <h2>3. 合档样例（无需上传，直接体验完整流程）</h2>
     <p class="muted">
       旧档参数：缺测码 {{ sample_params.old.missing }}、比例 {{ sample_params.old.scale }}、
       零点 {{ sample_params.old.zero }}；新档参数：缺测码 {{ sample_params.new.missing }}、
@@ -127,6 +131,125 @@
       </form>
       <a class="btn btn-green" href="{{ url_for('download_sample') }}">下载样例 Parquet</a>
     </div>
+  </div>
+
+  <div class="card">
+    <h2>4. 旧复核软件回单算法核对</h2>
+    <p class="muted">
+      回单 CSV 表头固定为 <code>station,utc_second,diff</code>，按测点、UTC 秒升序，
+      每秒每点至多一行；差值为新水位减旧水位（毫米），软件没算的秒位不列。
+      服务用同一份对照档（合档 Parquet，含未报/报缺保留码与原列位宽）检验四种口径：
+      「跳过任一侧未报或报缺 / 把保留码当实测」分别与
+      「精确相减 / 按原列位宽有符号回绕」组合，列出能重现整份回单的口径，
+      并为每种被排除口径指出第一处多算、漏算或错算及两侧原值。
+      全程分块读档；读档或解析失败时不出诊断。
+    </p>
+    <form method="post" action="{{ url_for('audit_receipt') }}" enctype="multipart/form-data">
+      <table>
+        <tbody>
+          <tr>
+            <th style="width:150px">对照档来源</th>
+            <td>
+              <label><input type="radio" name="ref_source" value="upload" checked>
+                上传对照档 Parquet</label>
+              <label style="margin-left:16px"><input type="radio" name="ref_source"
+                value="audit_sample"> 用下方样例对照档</label>
+            </td>
+          </tr>
+          <tr>
+            <th>对照档 Parquet</th>
+            <td><input type="file" name="ref_file" accept=".parquet"></td>
+          </tr>
+          <tr>
+            <th>回单 CSV</th>
+            <td><input type="file" name="receipt_file" accept=".csv,text/csv" required></td>
+          </tr>
+          <tr>
+            <th>对照档 SHA-256</th>
+            <td><input type="text" name="digest"
+                        placeholder="粘贴对照档下载页给出的内容 SHA-256">
+                <div class="hint">核对时填所用摘要；与现档不符将提示按现档重跑回单。
+                  留空则不做摘要校验、结果按现档摘要标注。</div></td>
+          </tr>
+        </tbody>
+      </table>
+      <p><button class="btn btn-primary" type="submit">开始核对</button></p>
+    </form>
+
+    <h2 style="margin-top:18px">样例对照档与样例回单（可直接试跑）</h2>
+    <p class="muted">
+      参数：两侧比例均为 1、零点均为 0；旧档缺测码
+      {{ audit_sample_params.old.missing }}，新档缺测码
+      {{ audit_sample_params.new.missing }}。该样例刻意覆盖未报、报缺与
+      16 位有符号回绕，四种口径互不相同。
+      {% if audit_meta %}样例对照档已生成：{{ audit_meta.rows }} 行，类型
+        {{ audit_meta.level_type }}。{% endif %}
+      {% if audit_digest %}<br>样例对照档内容 SHA-256：<code>{{ audit_digest }}</code>{% endif %}
+    </p>
+    <div class="row-actions">
+      <form method="post" action="{{ url_for('build_audit_sample') }}">
+        <button class="btn btn-primary" type="submit">生成样例对照档</button>
+      </form>
+      <a class="btn btn-green" href="{{ url_for('download_audit_receipt') }}">下载样例回单 CSV</a>
+    </div>
+
+    {% if report %}
+    <div style="margin-top:18px">
+      <h2>核对结果</h2>
+      <table>
+        <tbody>
+          <tr><th style="width:200px">对照档来源</th>
+              <td>{{ "样例对照档" if report.source == "audit_sample" else "本次上传" }}</td></tr>
+          <tr><th>所用内容 SHA-256</th>
+              <td><code>{{ report.actual_digest }}</code>
+                {% if not report.provided_digest %}<span class="muted">（未填摘要，按现档）</span>{% endif %}
+              </td></tr>
+          <tr><th>换档情况</th>
+              <td>{% if report.stale %}
+                    <span style="color:var(--red);font-weight:600">核对期间检测到换档，以下结果按旧档标注</span>
+                  {% else %}全程同一份档，未换档{% endif %}</td></tr>
+          <tr><th>回单行数</th><td>{{ report.result.receipt_rows }}</td></tr>
+        </tbody>
+      </table>
+
+      <h2 style="color:var(--green)">能重现整份回单的口径（{{ report.result.matched|length }} 种）</h2>
+      {% if report.result.matched %}
+      <table>
+        <thead><tr><th>口径</th><th>说明</th><th>该口径列出的秒位数</th></tr></thead>
+        <tbody>
+          {% for p in report.result.matched %}
+          <tr>
+            <td>{{ p.name }}</td><td>{{ p.description }}</td><td>{{ p.expected_rows }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="muted">四种口径均无法重现整份回单。</p>
+      {% endif %}
+
+      <h2 style="color:var(--red)">被排除口径及第一处差异（{{ report.result.excluded|length }} 种）</h2>
+      <table>
+        <thead>
+          <tr><th>口径</th><th>差异类型</th><th>测点/UTC秒</th>
+              <th>旧侧原值</th><th>新侧原值</th><th>口径应得</th><th>回单实列</th></tr>
+        </thead>
+        <tbody>
+          {% for p in report.result.excluded %}
+          <tr>
+            <td>{{ p.name }}<div class="hint">{{ p.description }}</div></td>
+            <td><strong>{{ p.issue.kind }}</strong></td>
+            <td>{{ p.issue.station }} / {{ p.issue.utc_second }}</td>
+            <td>{{ p.issue.old_raw }}</td>
+            <td>{{ p.issue.new_raw }}</td>
+            <td>{{ p.issue.expected }}</td>
+            <td>{{ p.issue.actual }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
   </div>
 </div>
 </body>

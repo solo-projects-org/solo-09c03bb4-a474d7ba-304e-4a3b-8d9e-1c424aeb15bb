@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -27,6 +28,15 @@ from flask import (
     url_for,
 )
 
+from .audit import (
+    AuditError,
+    DigestMismatchError,
+    is_swapped,
+    run_audit,
+    sha256_file,
+    stat_snapshot,
+    verify_digest,
+)
 from .merge import MergeError, parse_side_params, run_pipeline
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -36,8 +46,14 @@ SAMPLE_PARAMS = {
     "old": {"missing": "-9000", "scale": "0.5", "zero": "1000"},
     "new": {"missing": "-9999", "scale": "0.25", "zero": "100"},
 }
+# 算法核对样例参数(与 samples/audit_*.csv 配套,比例均为 1、零点为 0)
+AUDIT_SAMPLE_PARAMS = {
+    "old": {"missing": "-9000", "scale": "1", "zero": "0"},
+    "new": {"missing": "-9999", "scale": "1", "zero": "0"},
+}
 MAX_CONTENT_MB = int(os.environ.get("TIDE_MAX_CONTENT_MB", "512"))
 
+logger = logging.getLogger(__name__)
 merge_lock = threading.Lock()
 
 
@@ -55,6 +71,8 @@ def create_app() -> Flask:
     output_meta = os.path.join(data_dir, "water_levels.meta.json")
     sample_parquet = os.path.join(data_dir, "sample.parquet")
     sample_meta = os.path.join(data_dir, "sample.meta.json")
+    audit_sample_parquet = os.path.join(data_dir, "audit_sample.parquet")
+    audit_sample_meta = os.path.join(data_dir, "audit_sample.meta.json")
 
     # -- 辅助 ----------------------------------------------------------------
 
@@ -65,6 +83,15 @@ def create_app() -> Flask:
             with open(path, encoding="utf-8") as f:
                 return json.load(f)
         except (OSError, json.JSONDecodeError):
+            return None
+
+    def safe_digest(path: str) -> str | None:
+        """供页面展示的内容 SHA-256;读失败不报错、不影响页面。"""
+        if not os.path.exists(path):
+            return None
+        try:
+            return sha256_file(path)
+        except AuditError:
             return None
 
     def save_upload(field: str, workdir: str) -> str:
@@ -89,8 +116,13 @@ def create_app() -> Flask:
             "index.html",
             max_mb=MAX_CONTENT_MB,
             sample_params=SAMPLE_PARAMS,
+            audit_sample_params=AUDIT_SAMPLE_PARAMS,
             meta=load_meta(output_meta),
             sample_meta=load_meta(sample_meta),
+            audit_meta=load_meta(audit_sample_meta),
+            ref_digest=safe_digest(output_parquet),
+            audit_digest=safe_digest(audit_sample_parquet),
+            report=None,
         )
 
     # -- 上传合档 ------------------------------------------------------------
@@ -161,6 +193,134 @@ def create_app() -> Flask:
         except MergeError as e:
             flash(f"样例合档失败:{e}。", "error")
         return redirect(url_for("index"))
+
+    # -- 算法核对样例对照档 ---------------------------------------------------
+
+    @app.post("/build-audit-sample")
+    def build_audit_sample():
+        old_csv = os.path.join(SAMPLE_DIR, "audit_old.csv")
+        new_csv = os.path.join(SAMPLE_DIR, "audit_new.csv")
+        if not (os.path.exists(old_csv) and os.path.exists(new_csv)):
+            flash("核对样例文件缺失。", "error")
+            return redirect(url_for("index"))
+        try:
+            old_params = parse_side_params(
+                AUDIT_SAMPLE_PARAMS["old"]["missing"],
+                AUDIT_SAMPLE_PARAMS["old"]["scale"],
+                AUDIT_SAMPLE_PARAMS["old"]["zero"], "旧档",
+            )
+            new_params = parse_side_params(
+                AUDIT_SAMPLE_PARAMS["new"]["missing"],
+                AUDIT_SAMPLE_PARAMS["new"]["scale"],
+                AUDIT_SAMPLE_PARAMS["new"]["zero"], "新档",
+            )
+            with merge_lock:
+                run_pipeline(
+                    old_csv, new_csv, old_params, new_params,
+                    audit_sample_parquet, audit_sample_meta,
+                    sources={"mode": "audit-sample"},
+                )
+            digest = sha256_file(audit_sample_parquet)
+            flash(
+                "核对样例对照档已生成,内容 SHA-256(见页面第 4 区):" + digest,
+                "ok",
+            )
+        except (MergeError, AuditError) as e:
+            flash(f"样例对照档生成失败:{e}。", "error")
+        return redirect(url_for("index"))
+
+    @app.get("/download-audit-receipt")
+    def download_audit_receipt():
+        receipt = os.path.join(SAMPLE_DIR, "sample_receipt.csv")
+        if not os.path.exists(receipt):
+            abort(404, description="样例回单缺失")
+        return send_file(
+            receipt,
+            as_attachment=True,
+            download_name="sample_receipt.csv",
+            mimetype="text/csv",
+        )
+
+    # -- 回单算法核对 ---------------------------------------------------------
+
+    @app.post("/audit")
+    def audit_receipt():
+        workdir = tempfile.mkdtemp(prefix="tide-audit-")
+        report = None
+        try:
+            source = (request.form.get("ref_source") or "").strip()
+            provided_digest = (request.form.get("digest") or "").strip()
+            receipt_field = request.files.get("receipt_file")
+            if receipt_field is None or receipt_field.filename == "":
+                flash("缺少回单 CSV 文件。", "error")
+                return redirect(url_for("index"))
+            receipt_path = os.path.join(workdir, "receipt.csv")
+            with open(receipt_path, "wb") as out:
+                shutil.copyfileobj(receipt_field.stream, out,
+                                   length=1024 * 1024)
+
+            if source == "audit_sample":
+                ref_path = audit_sample_parquet
+                if not os.path.exists(ref_path):
+                    flash("样例对照档尚未生成,请先在第 4 区点「生成样例对照档」。",
+                          "error")
+                    return redirect(url_for("index"))
+            else:
+                ref_field = request.files.get("ref_file")
+                if ref_field is None or ref_field.filename == "":
+                    flash("缺少对照档 Parquet 文件。", "error")
+                    return redirect(url_for("index"))
+                ref_path = os.path.join(workdir, "reference.parquet")
+                with open(ref_path, "wb") as out:
+                    shutil.copyfileobj(ref_field.stream, out,
+                                       length=1024 * 1024)
+
+            # 核对全程读同一份档:先取指纹与摘要,结束前再比对是否换档
+            before = stat_snapshot(ref_path)
+            try:
+                actual_digest = verify_digest(ref_path, provided_digest)
+                # 先解析回单与对照档,任一步失败都不出诊断
+                result = run_audit(ref_path, receipt_path)
+            finally:
+                after = stat_snapshot(ref_path)
+            stale = is_swapped(before, after)
+
+            report = {
+                "result": result,
+                "actual_digest": actual_digest,
+                "provided_digest": provided_digest or "",
+                "stale": stale,
+                "source": "audit_sample" if source == "audit_sample" else "upload",
+            }
+        except DigestMismatchError as e:
+            flash(f"摘要不符:所填 {e.provided} 与现档内容 SHA-256"
+                  f"({e.actual})不一致,请按现档重跑回单后再核对。", "error")
+            return redirect(url_for("index"))
+        except AuditError:
+            # 读档或解析失败:不出诊断
+            logger.warning("audit failed due to reference/receipt read error",
+                           exc_info=True)
+            flash("读档或解析失败,未出诊断。请检查文件后重试。", "error")
+            return redirect(url_for("index"))
+        except Exception:
+            logger.warning("audit failed unexpectedly", exc_info=True)
+            flash("读档或解析失败,未出诊断。请检查文件后重试。", "error")
+            return redirect(url_for("index"))
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+        return render_template(
+            "index.html",
+            max_mb=MAX_CONTENT_MB,
+            sample_params=SAMPLE_PARAMS,
+            audit_sample_params=AUDIT_SAMPLE_PARAMS,
+            meta=load_meta(output_meta),
+            sample_meta=load_meta(sample_meta),
+            audit_meta=load_meta(audit_sample_meta),
+            ref_digest=safe_digest(output_parquet),
+            audit_digest=safe_digest(audit_sample_parquet),
+            report=report,
+        )
 
     # -- 下载(分块发送,不整载入内存) --------------------------------------
 
