@@ -1,0 +1,23 @@
+services:
+  tide-merge:
+    build: .
+    image: tide-merge:latest
+    container_name: tide-merge
+    ports:
+      - "8080:8080"
+    environment:
+      # 单次上传请求大小上限(MB);合档串行,避免并发覆盖结果
+      TIDE_MAX_CONTENT_MB: "512"
+      TIDE_SECRET_KEY: "change-me-in-production"
+    volumes:
+      # 结果文件持久化在宿主机:任何合档失败都不影响上次的完整文件
+      - tide-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  tide-data:

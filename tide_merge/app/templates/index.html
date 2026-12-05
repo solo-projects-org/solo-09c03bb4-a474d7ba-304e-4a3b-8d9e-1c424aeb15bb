@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>港区换装点水位合档</title>
+<style>
+  :root { --bd:#c9d2dc; --blue:#1f5fa8; --red:#b3261e; --green:#1e6b3a; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; padding: 24px; background: #f4f6f8; color: #1d2733; }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  h1 { font-size: 22px; }
+  h2 { font-size: 17px; margin: 20px 0 10px; }
+  .card { background: #fff; border: 1px solid var(--bd); border-radius: 8px;
+          padding: 18px 20px; margin-bottom: 18px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid var(--bd); padding: 8px 10px; text-align: left;
+           font-size: 14px; }
+  th { background: #eef2f6; }
+  input[type=file], input[type=text] { width: 100%; padding: 6px 8px;
+           border: 1px solid var(--bd); border-radius: 6px; font-size: 14px; }
+  td .hint { color: #667; font-size: 12px; margin-top: 4px; }
+  .btn { display: inline-block; padding: 9px 18px; border: 0; border-radius: 6px;
+         cursor: pointer; font-size: 14px; text-decoration: none; color: #fff; }
+  .btn-primary { background: var(--blue); }
+  .btn-green { background: var(--green); }
+  .btn-gray { background: #5b6b7d; }
+  .flash { padding: 10px 14px; border-radius: 6px; margin-bottom: 14px;
+           font-size: 14px; white-space: pre-wrap; }
+  .flash.ok { background: #e3f2e8; color: var(--green); border: 1px solid #aed8bd; }
+  .flash.error { background: #fbe9e7; color: var(--red); border: 1px solid #e8bcb8; }
+  .muted { color: #5f6b78; font-size: 13px; }
+  code { background: #eef2f6; padding: 1px 5px; border-radius: 4px; }
+  .row-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>港区换装点水位合档（旧复核软件对照新旧两套水位）</h1>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <div class="card">
+    <h2>1. 上传两份读数码 CSV 合档</h2>
+    <p class="muted">
+      CSV 表头固定为 <code>station,utc_second,code</code>，按测点、UTC 秒升序排列，
+      同一测点每秒最多一行。实测水位 = 读数码 × 比例 + 零点，须精确为整毫米。
+      单次请求上限 {{ max_mb }} MB；上传、合档、下载均为流式处理，不整载入内存。
+    </p>
+    <form method="post" action="{{ url_for('merge_upload') }}" enctype="multipart/form-data">
+      <table>
+        <thead>
+          <tr><th style="width:90px"></th><th>旧档（换仪器前）</th><th>新档（换仪器后）</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th>CSV 文件</th>
+            <td><input type="file" name="old_file" accept=".csv,text/csv" required></td>
+            <td><input type="file" name="new_file" accept=".csv,text/csv" required></td>
+          </tr>
+          <tr>
+            <th>缺测码</th>
+            <td><input type="text" name="old_missing" required placeholder="如 -9000"></td>
+            <td><input type="text" name="new_missing" required placeholder="如 -9999"></td>
+          </tr>
+          <tr>
+            <th>比例</th>
+            <td><input type="text" name="old_scale" required placeholder="如 0.5">
+                <div class="hint">有限十进制数</div></td>
+            <td><input type="text" name="new_scale" required placeholder="如 0.25">
+                <div class="hint">有限十进制数</div></td>
+          </tr>
+          <tr>
+            <th>零点 (mm)</th>
+            <td><input type="text" name="old_zero" required placeholder="如 1000"></td>
+            <td><input type="text" name="new_zero" required placeholder="如 100"></td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        <button class="btn btn-primary" type="submit">上传并合档</button>
+      </p>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>2. 下载当前合档结果</h2>
+    {% if meta %}
+      <table>
+        <tbody>
+          <tr><th>总行数（按测点+UTC秒对齐）</th><td>{{ meta.rows }}</td></tr>
+          <tr><th>水位列类型（两列统一）</th><td>{{ meta.level_type }}</td></tr>
+          <tr><th>保留码：未报 / 报缺</th>
+              <td>{{ meta.sentinels.unreported }} / {{ meta.sentinels.missing }}</td></tr>
+          <tr><th>旧档 行数 / 实测 / 缺测</th>
+              <td>{{ meta.old.rows }} / {{ meta.old.measured }} / {{ meta.old.missing }}
+                  （实测范围 {{ meta.old.min_level }} ~ {{ meta.old.max_level }} mm）</td></tr>
+          <tr><th>新档 行数 / 实测 / 缺测</th>
+              <td>{{ meta.new.rows }} / {{ meta.new.measured }} / {{ meta.new.missing }}
+                  （实测范围 {{ meta.new.min_level }} ~ {{ meta.new.max_level }} mm）</td></tr>
+        </tbody>
+      </table>
+    {% else %}
+      <p class="muted">尚无成功合档文件。合档成功后此处显示元数据并提供下载。</p>
+    {% endif %}
+    <p><a class="btn btn-green {{ '' if meta else 'btn-gray' }}"
+          href="{{ url_for('download') }}">下载 water_levels.parquet</a></p>
+  </div>
+
+  <div class="card">
+    <h2>3. 样例数据（无需上传，直接体验完整流程）</h2>
+    <p class="muted">
+      旧档参数：缺测码 {{ sample_params.old.missing }}、比例 {{ sample_params.old.scale }}、
+      零点 {{ sample_params.old.zero }}；新档参数：缺测码 {{ sample_params.new.missing }}、
+      比例 {{ sample_params.new.scale }}、零点 {{ sample_params.new.zero }}。
+      {% if sample_meta %}上次样例结果：{{ sample_meta.rows }} 行，类型
+        {{ sample_meta.level_type }}。{% endif %}
+    </p>
+    <div class="row-actions">
+      <form method="post" action="{{ url_for('merge_sample') }}">
+        <button class="btn btn-primary" type="submit">用样例合档</button>
+      </form>
+      <a class="btn btn-green" href="{{ url_for('download_sample') }}">下载样例 Parquet</a>
+    </div>
+  </div>
+</div>
+</body>
+</html>
